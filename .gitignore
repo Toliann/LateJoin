@@ -47,6 +47,9 @@ bld/
 [Ll]og/
 [Ll]ogs/
 
+# Packaged mod zips produced by the build
+src/*.zip
+
 # Build results on 'Bin' directories
 **/[Bb]in/*
 # Uncomment if you have tasks that rely on *.refresh files to move binaries
@@ -426,3 +429,4 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+.gitignore

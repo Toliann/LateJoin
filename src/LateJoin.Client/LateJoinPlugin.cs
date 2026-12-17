@@ -17,6 +17,7 @@ public sealed class LateJoinPlugin : BaseUnityPlugin
 {
     private const string HarmonyId = "com.tolian.latejoin";
     private static readonly HashSet<string> ActiveRaidServers = new HashSet<string>(StringComparer.Ordinal);
+    private static readonly HashSet<string> ActivePresenceRaids = new HashSet<string>(StringComparer.Ordinal);
     private static ManualLogSource _logger;
     private Harmony _harmony;
     private static bool _lateJoinRequested;
@@ -43,8 +44,12 @@ public sealed class LateJoinPlugin : BaseUnityPlugin
             "RefreshUI",
             nameof(EnableActiveRaidEntriesPrefix));
         Patch(
-            "Fika.Core.UI.Custom.MatchMakerUIScript",
-            "JoinMatch",
+            "Fika.Core.UI.Custom.MainMenuUIScript",
+            "SetupPlayers",
+            nameof(EnableActiveRaidPresenceJoinPrefix));
+        Patch(
+            "Fika.Core.Networking.FikaPingingClient",
+            "Init",
             nameof(RecordLateJoinPrefix));
         Patch(
             "Fika.Core.Main.GameMode.ClientGameController",
@@ -203,18 +208,73 @@ public sealed class LateJoinPlugin : BaseUnityPlugin
         return false;
     }
 
+    // FikaPingingClient.Init(serverId) is the common first step of both the matchmaker
+    // lobby join and the Online Players direct join, so the late-join flag is decided here.
     private static bool RecordLateJoinPrefix(object[] __args)
     {
-        _lateJoinRequested = __args.Length > 1
-            && __args[1] is string serverId
-            && ActiveRaidServers.Contains(serverId);
+        var serverId = __args.Length > 0 ? __args[0] as string : null;
+        _lateJoinRequested = !string.IsNullOrEmpty(serverId)
+            && (ActiveRaidServers.Contains(serverId) || ActivePresenceRaids.Contains(serverId));
 
         if (_lateJoinRequested)
         {
-            _logger.LogInfo($"Starting a late join to Fika server {__args[1]}.");
+            _logger.LogInfo($"Starting a late join to Fika server {serverId}.");
         }
 
         return true;
+    }
+
+    // Fika's Online Players list only adds the Join button when the player's raid has not
+    // started yet. Presenting started raids as not-started lets Fika build its own button,
+    // and the match id is remembered so the join is routed through the late-join path.
+    private static void EnableActiveRaidPresenceJoinPrefix(object[] __args)
+    {
+        ActivePresenceRaids.Clear();
+        if (__args.Length == 0 || __args[0] is not Array presences)
+        {
+            return;
+        }
+
+        var presenceType = presences.GetType().GetElementType()
+            ?? throw new InvalidOperationException("Fika presence entries have no element type.");
+        var activityField = AccessTools.Field(presenceType, "Activity")
+            ?? throw new MissingFieldException(presenceType.FullName, "Activity");
+        var raidInformationField = AccessTools.Field(presenceType, "RaidInformation")
+            ?? throw new MissingFieldException(presenceType.FullName, "RaidInformation");
+        var raidInformationType = Nullable.GetUnderlyingType(raidInformationField.FieldType)
+            ?? throw new InvalidOperationException("Fika presence RaidInformation is not nullable.");
+        var startedField = AccessTools.Field(raidInformationType, "Started")
+            ?? throw new MissingFieldException(raidInformationType.FullName, "Started");
+        var matchIdField = AccessTools.Field(raidInformationType, "MatchId")
+            ?? throw new MissingFieldException(raidInformationType.FullName, "MatchId");
+        var inRaid = Enum.Parse(activityField.FieldType, "IN_RAID");
+
+        for (var i = 0; i < presences.Length; i++)
+        {
+            var presence = presences.GetValue(i);
+            if (presence == null || !Equals(activityField.GetValue(presence), inRaid))
+            {
+                continue;
+            }
+
+            // A Nullable<RaidInformation> boxes to either null or a boxed RaidInformation.
+            var information = raidInformationField.GetValue(presence);
+            if (information == null || startedField.GetValue(information) is not bool started || !started)
+            {
+                continue;
+            }
+
+            var matchId = matchIdField.GetValue(information) as string;
+            if (string.IsNullOrEmpty(matchId))
+            {
+                continue;
+            }
+
+            ActivePresenceRaids.Add(matchId);
+            startedField.SetValue(information, false);
+            raidInformationField.SetValue(presence, information);
+            presences.SetValue(presence, i);
+        }
     }
 
     private static bool RequestLiveHostStatePrefix(ref IEnumerator __result)
@@ -378,6 +438,7 @@ public sealed class LateJoinPlugin : BaseUnityPlugin
     {
         _lateJoinRequested = false;
         ActiveRaidServers.Clear();
+        ActivePresenceRaids.Clear();
     }
 
     private static object GetSingleton(string typeName)
